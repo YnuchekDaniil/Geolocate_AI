@@ -9,36 +9,80 @@
 
 GPS из EXIF отображается отдельно от визуального результата. Для картографических тайлов и переходов в Mapillary нужен интернет.
 
-## Запуск в Windows
+## Скачивание и запуск в Windows
 
-В подготовленной папке проекта выполните:
+Команды рассчитаны на PowerShell и 64-разрядный Python 3.12. Если у вас уже есть подготовленная копия с окружением и данными, перейдите к [проверке и запуску](#проверка-и-запуск).
+
+### Получение исходников
+
+Откройте PowerShell в папке, где хотите разместить проект. При наличии Git выполните
 
 ```powershell
-.\start.bat --check
-.\start.bat
+git clone https://github.com/YnuchekDaniil/Geolocate_AI.git
+cd Geolocate_AI
 ```
 
-Сайт открывается на `http://127.0.0.1:8501`. Проверка перед запуском показывает, установлены ли зависимости и доступны ли локальные веса, индексы и кэши.
+Можно также [скачать ZIP](https://github.com/YnuchekDaniil/Geolocate_AI/archive/refs/heads/main.zip), распаковать архив и открыть PowerShell в папке с `app.py` и `start.bat`. Все следующие команды выполняются из этой папки.
 
-<details>
-<summary>Установка из исходников</summary>
+### Установка зависимостей
 
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip check
 ```
 
-Для запуска перенесите локальную папку `data/dataset/` из подготовленной копии проекта. Модели `facebook/dinov2-small` и `geolocal/StreetCLIP` должны быть в кэше Hugging Face. Для полного локального режима укажите папку SALAD с `dino_salad.ckpt` и `gallery/`.
+Если команда `py -3.12` недоступна, укажите путь к установленному Python 3.12, например `& 'C:\Python312\python.exe' -m venv .venv`. Активировать окружение отдельно не требуется.
+
+### Мировой поиск
+
+GitHub содержит исходники, справочники и пример `examples/222.jpg`. Приложение загружает модели из локального кэша Hugging Face. На новом компьютере с доступом к интернету один раз загрузите StreetCLIP в кэш текущего пользователя
 
 ```powershell
-$env:HF_HUB_CACHE = 'C:\GeoLocateCache\hub'
-$env:GEOLOCATE_SALAD_CACHE = 'C:\GeoLocateCache\salad'
+.\.venv\Scripts\python.exe -c "from huggingface_hub import snapshot_download; snapshot_download('geolocal/StreetCLIP', allow_patterns=['*.json', '*.txt', 'pytorch_model.bin'])"
+```
+
+Если кэш уже перенесён с другого компьютера, укажите его расположение до запуска, например `$env:HF_HUB_CACHE = 'C:\GeoLocateCache\hub'`. Это каталог, внутри которого находится `models--geolocal--StreetCLIP`. Переменные `$env:` действуют в текущем сеансе PowerShell.
+
+Для базового мирового поиска достаточно StreetCLIP и справочников из репозитория. Перейдите к [запуску](#проверка-и-запуск), выберите **Весь мир** → **Открыть пример** → **Фото из папки examples** и нажмите **Определить местоположение**. На проверенной конфигурации этот пример даёт Берлин, Германия. Дополнительные уличные индексы и настройки ранжирования доступны в полной копии.
+
+### Полная конфигурация с поиском по Минску и Гродно
+
+**Для воспроизведения результатов по Беларуси нужен отдельный набор данных.** Перенесите из подготовленной копии каталог `data/dataset/` целиком, сохранив структуру папок с фотографиями, словарём VLAD, индексами, обученными весами и параметрами поиска. Здесь же находятся дополнительные уличные эталоны и настройки мирового режима. Эти файлы отсутствуют в Git и ZIP. Одной установки Python-пакетов и загрузки DINOv2 для локального поиска недостаточно.
+
+Если DINOv2 ещё нет в кэше, загрузите модель
+
+```powershell
+.\.venv\Scripts\python.exe -c "from huggingface_hub import snapshot_download; snapshot_download('facebook/dinov2-small', allow_patterns=['config.json', 'preprocessor_config.json', 'model.safetensors'])"
+```
+
+Для уточнения SALAD нужен совместимый с индексом каталог с `dino_salad.ckpt` и `gallery/`. Если он хранится отдельно, укажите фактический путь, например `$env:GEOLOCATE_SALAD_CACHE = 'D:\GeoLocator_SALAD_Cache'`.
+
+### Проверка и запуск
+
+```powershell
 .\start.bat --check
 ```
 
-Для инструментов подготовки данных установите `requirements-tools.txt`. Для команд, обращающихся к Mapillary, скопируйте `.env.example` в `.env` и заполните `MAPILLARY_ACCESS_TOKEN`.
+Проверка выводит JSON и завершает работу. Поле `base_ready` учитывает **оба** режима. Значение `full_demo_ready: true` означает, что проверка нашла и дополнительные ресурсы. При неполной конфигурации код возврата равен 1. Отсутствующие файлы перечислены в полях `missing`. Если подготовлен только мировой поиск, ожидайте `base_ready: false` и проверьте `required.StreetCLIP.ok`. При запуске переключитесь с режима «Минск и Гродно» на «Весь мир».
 
-</details>
+Запустите сайт отдельной командой
+
+```powershell
+.\start.bat
+```
+
+Откройте адрес из терминала, обычно [http://127.0.0.1:8501](http://127.0.0.1:8501). Для остановки нажмите Ctrl+C в терминале.
+
+### Подготовка данных и тесты
+
+Для [инструментов подготовки данных](dataset_builder/README.md) и запуска полного набора тестов нужны дополнительные зависимости
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-tools.txt
+```
+
+Для загрузки фотографий через Mapillary создайте `.env` по образцу `.env.example` и заполните `MAPILLARY_ACCESS_TOKEN`. Для поиска по готовым данным ключ не нужен.
 
 ## Структура репозитория
 
@@ -74,7 +118,7 @@ $env:GEOLOCATE_SALAD_CACHE = 'C:\GeoLocateCache\salad'
 .\.venv\Scripts\python.exe -m evaluation.check_app_launch global --json output/project_readiness/global_smoke.json
 ```
 
-Для интеграционных проверок понадобятся те же локальные данные и кэши, что и для приложения.
+Проверка `global` использует фотографию Берлина из репозитория. Для `local` требуются полный локальный индекс, SALAD и фотографии галереи. Дополнительная проверка `global --unesco` использует пример из `data/dataset/global_examples_v1/12.jpg`.
 
 Янучек Даниил Александрович, 4 курс\
 **УО «Гродненский государственный университет имени Янки Купалы»**\

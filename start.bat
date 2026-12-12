@@ -6,9 +6,11 @@ if not exist ".venv\Scripts\python.exe" (
     pause
     exit /b 1
 )
-if /I "%~1"=="--check" (
-    ".venv\Scripts\python.exe" -m evaluation.check_project_setup
-    exit /b
-)
+if /I "%~1"=="--check" goto check
 ".venv\Scripts\python.exe" -m streamlit run app.py --server.address 127.0.0.1 %*
 if errorlevel 1 pause
+exit /b
+
+:check
+".venv\Scripts\python.exe" -m evaluation.check_project_setup
+exit /b %errorlevel%
