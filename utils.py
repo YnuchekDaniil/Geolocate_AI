@@ -1,24 +1,479 @@
+import csv
 import os
-import pandas as pd
-import torch
-import streamlit as st
-from PIL import Image
-from PIL.ExifTags import TAGS, GPSTAGS
-from transformers import CLIPProcessor, CLIPModel
-from geopy.distance import geodesic
+from dataclasses import dataclass, replace
+from functools import cached_property, lru_cache
+from pathlib import Path
 
-# 1. СЛОВАРИ СЕМАНТИЧЕСКОГО АНАЛИЗА
+from PIL.ExifTags import GPSTAGS, IFD
+
+ROOT = Path(__file__).resolve().parent
+DATASET = ROOT / "data" / "dataset"
+EXPERIMENTS = DATASET / "experiments"
+STREETCLIP_INDEX = EXPERIMENTS / "streetclip_retrieval" / "train_flat_embeddings.npz"
+
+CITY_LABELS = {"Minsk": "Минск", "Grodno": "Гродно"}
+LOCAL_CITY_CODES = {"minsk": "Minsk", "grodno": "Grodno", "hrodna": "Grodno"}
+
+
+@dataclass(frozen=True)
+class PhotoMatch:
+    image_id: str
+    path: Path
+    latitude: float
+    longitude: float
+
+    @property
+    def url(self):
+        return f"https://www.mapillary.com/app/?pKey={self.image_id}"
+
+
+@dataclass(frozen=True)
+class UnescoMatch:
+    site_id: int
+    name: str
+    latitude: float
+    longitude: float
+
+    @property
+    def url(self):
+        return f"https://whc.unesco.org/en/list/{self.site_id}/"
+
+
+@dataclass(frozen=True)
+class Location:
+    city: str
+    country: str
+    latitude: float
+    longitude: float
+    region: str = ""
+    matches: tuple[PhotoMatch, ...] = ()
+    alternatives: tuple[str, ...] = ()
+    method: str = ""
+    regional_retrieval: bool = False
+    text_evidence: str = ""
+    population: int = 0
+    alternative_areas: tuple[tuple[float, float], ...] = ()
+    geometrically_verified: bool = False
+    sequence_count: int = 1
+    alternative_matches: tuple[PhotoMatch | None, ...] = ()
+    alternative_cities: tuple[tuple[str, float, float], ...] = ()
+    reference_alternatives: tuple[str, ...] = ()
+    country_supported: bool | None = None
+    city_supported: bool | None = None
+    region_estimate: str = ""
+    unesco: UnescoMatch | None = None
+
+
+def get_exif_coords(image):
+    try:
+        gps = {
+            GPSTAGS.get(tag, tag): value
+            for tag, value in image.getexif().get_ifd(IFD.GPSInfo).items()
+        }
+        coordinates = []
+        for axis, positive, negative, limit in (
+            ("Latitude", "N", "S", 90),
+            ("Longitude", "E", "W", 180),
+        ):
+            reference = gps[f"GPS{axis}Ref"]
+            if isinstance(reference, bytes):
+                reference = reference.decode("ascii")
+            if reference not in (positive, negative):
+                return None
+            degrees, minutes, seconds = map(float, gps[f"GPS{axis}"])
+            value = degrees + minutes / 60 + seconds / 3600
+            if not (0 <= value <= limit):
+                return None
+            coordinates.append(-value if reference == negative else value)
+        return tuple(coordinates)
+    except (AttributeError, KeyError, OSError, TypeError, ValueError, ZeroDivisionError):
+        return None
+
+
+def reference_path(city, image_id):
+    return DATASET / city.lower() / "flat" / f"{image_id}.jpg"
+
+
+def sequence_matches(index, ranked, limit=6):
+    matches = []
+    for row in ranked:
+        image_id = str(index["image_ids"][row])
+        path = (
+            ROOT / str(index["paths"][row]) if "paths" in index
+            else reference_path(str(index["cities"][row]), image_id)
+        )
+        if path.is_file():
+            matches.append(PhotoMatch(
+                image_id,
+                path,
+                float(index["latitudes"][row]),
+                float(index["longitudes"][row]),
+            ))
+        if len(matches) == limit:
+            break
+    return tuple(matches)
+
+
+def load_city_catalog(min_population=100_000, include_small_countries=True):
+    with (ROOT / "data" / "worldcities.csv").open(encoding="utf-8-sig", newline="") as file:
+        rows = list(csv.DictReader(file))
+    cities = {}
+    for row in sorted(rows, key=lambda row: float(row["population"] or 0), reverse=True):
+        if not include_small_countries and float(row["population"] or 0) < min_population:
+            continue
+        candidates = cities.setdefault(row["country"], {})
+        if candidates and float(row["population"] or 0) < min_population:
+            continue
+        if len(candidates) < 150 and row["city"] not in candidates:
+            candidates[row["city"]] = Location(
+                row["city"], row["country"], float(row["lat"]), float(row["lng"]), row["admin_name"],
+                population=int(float(row["population"] or 0)),
+            )
+    return dict(sorted(cities.items()))
+
+
+class StreetGeolocator:
+    def __init__(self):
+        import torch
+        from huggingface_hub import snapshot_download
+        from transformers import CLIPModel, CLIPProcessor
+
+        from dataset_builder.streetclip_build_index import MODEL_NAME
+
+        torch.set_num_threads(min(4, torch.get_num_threads()))
+        # A local directory also prevents Transformers' background conversion request.
+        checkpoint = snapshot_download(MODEL_NAME, local_files_only=True)
+        self.processor = CLIPProcessor.from_pretrained(checkpoint, local_files_only=True)
+        self.model = CLIPModel.from_pretrained(checkpoint, local_files_only=True).eval()
+        self.catalog = load_city_catalog()
+        self.countries = tuple(self.catalog)
+        self.country_features = self.encode_text(self.countries)
+        self.legacy_countries = tuple(load_city_catalog(include_small_countries=False))
+        self.legacy_features = self.country_features[[self.countries.index(c) for c in self.legacy_countries]]
+        self.logit_scale = self.model.logit_scale.exp().item()
+        self.city_features = lru_cache(maxsize=256)(self._city_features)
+        self.names_features = lru_cache(maxsize=256)(self._names_features)
+        self.script_features = lru_cache(maxsize=1)(self._script_features)
+        self.scene_prompts = {}
+        self.visual_index = load_streetclip_index()
+        from models.streetclip_regional import expand_references
+
+        self.multinational_index = expand_references(
+            self.visual_index, DATASET / "global_street_references_v1/release.npz"
+        )
+
+    def _city_features(self, country):
+        return self.encode_text([f"A photo taken in {city}, {country}." for city in self.catalog[country]])
+
+    @cached_property
+    def semantic_features(self):
+        return {category: self.encode_text(labels) for category, labels in SEMANTIC_FEATURES.items()}
+
+    def _names_features(self, country):
+        return self.encode_text(tuple(self.catalog[country]))
+
+    def _script_features(self):
+        from models.streetclip_semantics import SCRIPT_CUES
+
+        return self.encode_text([label for label, _ in SCRIPT_CUES])
+
+    def scene_features(self, label, countries):
+        import torch
+
+        prompts = [f"A photo of {label} in {country}" for country in countries]
+        missing = [prompt for prompt in prompts if prompt not in self.scene_prompts]
+        if missing:
+            self.scene_prompts.update(zip(missing, self.encode_text(missing), strict=True))
+        return torch.stack([self.scene_prompts[prompt] for prompt in prompts])
+
+    def encode_text(self, labels):
+        import torch
+        from torch.nn.functional import normalize
+
+        with torch.inference_mode():
+            chunks = []
+            for offset in range(0, len(labels), 64):
+                inputs = self.processor(
+                    text=list(labels[offset:offset + 64]), return_tensors="pt", padding=True, truncation=True
+                )
+                features = self.model.get_text_features(**inputs)
+                chunks.append(normalize(getattr(features, "pooler_output", features), dim=-1))
+            return torch.cat(chunks)
+
+    def locate(self, image, *, promote_joint=False):
+        import torch
+        from torch.nn.functional import normalize
+
+        with torch.inference_mode():
+            features = self.model.get_image_features(
+                **self.processor(images=image, return_tensors="pt")
+            )
+            query = normalize(getattr(features, "pooler_output", features), dim=-1)
+            location, vector = self.locate_query(image, query, promote_joint=promote_joint)
+            if not promote_joint and os.getenv("GEOLOCATE_STREETCLIP_CITY_RANKING", "1") != "0":
+                from models.streetclip_geographic_city import CITY_RANKING_SETTINGS
+
+                location = self.geographic_city_ranking.rank(query, location, CITY_RANKING_SETTINGS)
+                location = self.refine_country(query, location)
+                location = self.refine_alternatives(query, location)
+            return location, vector
+
+    @cached_property
+    def geographic_city_ranking(self):
+        from models.streetclip_geographic_city import GeographicCityRanking
+
+        return GeographicCityRanking(self)
+
+    @cached_property
+    def country_ranking(self):
+        from models.streetclip_country_ranking import load_country_ranking
+
+        return load_country_ranking(self)
+
+    @cached_property
+    def alternative_ranking(self):
+        from models.streetclip_alternatives import AlternativeRanking, load_settings
+
+        settings = load_settings()
+        return (AlternativeRanking(self), settings) if settings else None
+
+    def refine_alternatives(self, query, location):
+        if (location.method or location.regional_retrieval or len(location.reference_alternatives) >= 2
+                or os.getenv("GEOLOCATE_STREETCLIP_ALTERNATIVES", "1") == "0"
+                or os.getenv("GEOLOCATE_STREETCLIP_SEMANTICS", "script") != "script"
+                or self.alternative_ranking is None):
+            return location
+        ranker, settings = self.alternative_ranking
+        return ranker.rank(location, ranker.evidence(query, location), **settings)
+
+    @cached_property
+    def support_settings(self):
+        from models.streetclip_support import load_settings
+
+        return load_settings()
+
+    def assess_support(self, vector, location):
+        if (os.getenv("GEOLOCATE_STREETCLIP_SUPPORT", "1") == "0"
+                or os.getenv("GEOLOCATE_STREETCLIP_SEMANTICS", "script") != "script"
+                or os.getenv("GEOLOCATE_STREETCLIP_CITY_RANKING", "1") == "0"
+                or not self.support_settings):
+            return location
+        import torch
+
+        from models.streetclip_support import classify, score_margins
+
+        with torch.inference_mode():
+            verdict = classify(score_margins(self, torch.from_numpy(vector)[None], location), self.support_settings)
+        return replace(location, country_supported=verdict.get("country"), city_supported=verdict.get("city"))
+
+    @cached_property
+    def region_ranking(self):
+        from models.streetclip_regions import RegionRanking, load_settings
+
+        settings = load_settings()
+        return (RegionRanking(self), settings) if settings else None
+
+    def assess_region(self, vector, location):
+        if (location.method or location.regional_retrieval or location.text_evidence
+                or os.getenv("GEOLOCATE_STREETCLIP_REGIONS", "1") == "0"
+                or os.getenv("GEOLOCATE_STREETCLIP_CITY_RANKING", "1") == "0" or self.region_ranking is None):
+            return location
+        import torch
+
+        ranker, settings = self.region_ranking
+        with torch.inference_mode():
+            return ranker.rank(location, ranker.evidence(torch.from_numpy(vector)[None], location), **settings)
+
+    def refine_country(self, query, location):
+        if (location.method or location.regional_retrieval
+                or os.getenv("GEOLOCATE_STREETCLIP_COUNTRY_RANKING", "1") == "0"
+                or os.getenv("GEOLOCATE_STREETCLIP_SEMANTICS", "script") != "script"
+                or self.country_ranking is None):
+            return location
+        ranker, settings = self.country_ranking
+        evidence = ranker.evidence(query, location, max_lead=settings["max_lead"])
+        return ranker.rank(location, evidence, **settings)
+
+    def locate_query(self, image, query, *, promote_joint=False):
+        vector = query[0].cpu().numpy()
+        text = self.rank_query(query, promote_joint=promote_joint)
+        location = self.verify_image(image, vector, text)
+        if not location.method and not promote_joint and os.getenv("GEOLOCATE_STREETCLIP_REGIONAL", "1") != "0":
+            location = self.regional_location(vector, location)
+            location = self.multinational_location(vector, location)
+            location = self.confirm_reference_country(vector, text, location)
+        return location, vector
+
+    def confirm_reference_country(self, vector, text, location):
+        from models.streetclip_country_confirmation import MIN_LEAD, MIN_SUPPORT, confirm_country
+        from models.streetclip_regional import regional_scores
+
+        index = self.multinational_index
+        if (location.method or index is None or not index.get("balanced", False)
+                or os.getenv("GEOLOCATE_STREETCLIP_COUNTRY_CONFIRMATION", "1") == "0"):
+            return location
+        names, scores, gaps = regional_scores(index, vector)
+        name = names[0]
+        country = str(index["countries"][index["cities"] == name][0])
+        city = "Hrodna" if name == "Grodno" else str(name)
+        place = self.catalog.get(country, {}).get(city)
+        return confirm_country(text, location, place, float(scores[0]), float(gaps[0]),
+                               MIN_SUPPORT, MIN_LEAD, "gallery")
+
+    def multinational_location(self, vector, location):
+        from models.streetclip_regional import regional_city
+
+        catalog = self.multinational_index
+        city = regional_city(catalog, vector)
+        if city is None:
+            return location
+        country = str(catalog["countries"][catalog["cities"] == city][0])
+        if catalog.get("balanced", False) and country == "Belarus":
+            return location
+        official = "Hrodna" if city == "Grodno" else city
+        place = self.catalog.get(country, {}).get(official)
+        if place is None:
+            return location
+        original = f"{location.city}, {location.country}"
+        suggestion = f"{place.city}, {place.country}"
+        if location.country != country:
+            alternatives = tuple(dict.fromkeys((suggestion, *location.alternatives)))
+            reference = (suggestion, *location.reference_alternatives)
+            return replace(location, alternatives=alternatives[:2],
+                           reference_alternatives=tuple(label for label in alternatives[:2] if label in reference))
+        alternatives = tuple(dict.fromkeys((original, *location.alternatives)))
+        return replace(place, alternatives=tuple(option for option in alternatives if option != suggestion)[:2],
+                       regional_retrieval=True)
+
+    def regional_location(self, vector, location):
+        from models.streetclip_regional import regional_city
+
+        match = regional_city(self.visual_index, vector)
+        if match is None:
+            return location
+        city = next((name for name in self.catalog.get("Belarus", {}) if LOCAL_CITY_CODES.get(name.casefold()) == match), None)
+        if city is None:
+            return location
+        if location.country != "Belarus" and os.getenv("GEOLOCATE_STREETCLIP_REGIONAL", "1") != "force":
+            suggestion = f"{city}, Belarus"
+            alternatives = tuple(dict.fromkeys((suggestion, *location.alternatives)))
+            reference = (suggestion, *location.reference_alternatives)
+            return replace(location, alternatives=alternatives[:2],
+                           reference_alternatives=tuple(label for label in alternatives[:2] if label in reference))
+        alternatives = dict.fromkeys((f"{location.city}, {location.country}", *location.alternatives))
+        alternatives.pop(f"{city}, Belarus", None)
+        return replace(self.catalog["Belarus"][city], alternatives=tuple(alternatives)[:2], regional_retrieval=True)
+
+    def verify_image(self, image, vector, location, *, mask_overlay=True):
+        """Only a geometrically verified reference may override the text hypotheses."""
+        import numpy as np
+        from dataset_builder.dinov2_vlad_retrieval import unique_sequence_ranking
+        from models.belarus_geometry import geometric_support, local_features, reference_features
+        from models.finetuned_retrieval import verified_position
+
+        index = self.visual_index
+        if index is None or not len(index["cities"]):
+            return location
+        scores = index["embeddings"] @ vector
+        ranked = unique_sequence_ranking(scores, index["sequence_ids"])[:16]
+        query = local_features(image, bottom_margin=0.06 if mask_overlay else 0.0)
+        candidates, support = [], []
+        for i in ranked:
+            path = reference_path(str(index["cities"][i]), str(index["image_ids"][i]))
+            try:
+                reference = reference_features(str(index["image_ids"][i]), path)
+            except (OSError, ValueError, KeyError):
+                continue
+            candidates.append(i)
+            support.append(geometric_support(query, reference))
+        confirmed = verified_position(index, np.asarray(candidates, dtype=int), np.asarray(support), 16., 4.)
+        if confirmed is None:
+            return location
+        city, point, rows = confirmed
+        name = next((name for name in self.catalog["Belarus"] if LOCAL_CITY_CODES.get(name.casefold()) == city), city)
+        place = self.catalog["Belarus"].get(name, Location(name, "Belarus", *point))
+        alternatives = dict.fromkeys((f"{location.city}, {location.country}", *location.alternatives))
+        alternatives.pop(f"{name}, Belarus", None)
+        return replace(place, latitude=float(point[0]), longitude=float(point[1]), matches=sequence_matches(index, rows),
+                       alternatives=tuple(alternatives)[:2], method="StreetCLIP · геометрическая проверка")
+
+    def rank_query(self, query, *, promote_joint=False):
+        import torch
+        with torch.inference_mode():
+            semantics = os.getenv("GEOLOCATE_STREETCLIP_SEMANTICS", "script")
+            def probabilities(text_features):
+                return ((query @ text_features.T)[0] * self.logit_scale).softmax(dim=0)
+
+            cues = []
+            for category, label_features in (self.semantic_features.items() if semantics == "legacy" else ()):
+                scores = probabilities(label_features)
+                label_index = int(scores.argmax())
+                if scores[label_index] > 0.5:
+                    cues.append(SEMANTIC_FEATURES[category][label_index])
+
+            def rank_countries(features, names):
+                if semantics == "script":
+                    from models.streetclip_semantics import script_country_scores
+
+                    return script_country_scores(self, query, features, names)
+                scores = probabilities(features)
+                for label in cues:
+                    top = scores.topk(min(10, len(names))).indices
+                    scores[top] *= 1 + probabilities(self.scene_features(label, [names[i] for i in top])) * 0.5
+                return scores
+
+            country_scores = rank_countries(self.country_features, self.countries)
+
+            options = []
+            for idx in country_scores.topk(min(3, len(self.countries))).indices:
+                country = self.countries[int(idx)]
+                names = tuple(self.catalog[country])
+                # Absolute city logits are comparable across lists of unequal size.
+                scores = (query @ self.city_features(country).T)[0] * self.logit_scale
+                scores = scores + country_scores[idx].log()
+                for city_idx in scores.topk(min(3, len(names))).indices:
+                    city = names[int(city_idx)]
+                    options.append((float(scores[city_idx]), self.catalog[country][city]))
+            options.sort(key=lambda item: item[0], reverse=True)
+            winner = options[0][1].country
+            names = tuple(self.catalog[winner])
+            city_scores = query @ self.names_features(winner).T
+            joint = self.catalog[winner][names[int(city_scores.argmax())]]
+            legacy = self.legacy_countries[int(rank_countries(self.legacy_features, self.legacy_countries).argmax())]
+            old_names = tuple(self.catalog[legacy])
+            previous = self.catalog[legacy][old_names[int((query @ self.names_features(legacy).T).argmax())]]
+            primary = joint if promote_joint else previous
+            fallback = [joint, previous] + [loc for _, loc in options]
+            alternatives = tuple(dict.fromkeys(f"{loc.city}, {loc.country}" for loc in fallback if loc != primary))
+            return replace(primary, alternatives=alternatives[:2])
+
+
+def load_streetclip_index():
+    import numpy as np
+
+    if not STREETCLIP_INDEX.is_file():
+        return None
+    with np.load(STREETCLIP_INDEX, allow_pickle=False) as data:
+        return {
+            field: data[field]
+            for field in ("embeddings", "image_ids", "sequence_ids", "cities", "latitudes", "longitudes")
+        }
+
+
+def streetclip_matches(index, query, location):
+    import numpy as np
+
+    from dataset_builder.dinov2_vlad_retrieval import unique_sequence_ranking
+
+    city = LOCAL_CITY_CODES.get(location.city.casefold())
+    if index is None or location.country != "Belarus" or city is None:
+        return ()
+    candidates = np.flatnonzero(index["cities"] == city)
+    similarities = index["embeddings"] @ query
+    ranked = unique_sequence_ranking(similarities[candidates], index["sequence_ids"][candidates])
+    return sequence_matches(index, candidates[ranked])
+
 SEMANTIC_FEATURES = {
-    "Image Context": [
-        "A clear street view photograph taken outdoors",
-        "A geographic landscape or nature scenery",
-        "An indoor room interior or home furniture",
-        "A digital computer logo, icon or graphic emblem",
-        "A close-up studio shot of a product or object",
-        "A macro photo of an animal or pet",
-        "A text document, screenshot or abstract pattern"
-    ],
-
     "Architecture": [
         "Modern Urban Buildings", "General Residential Area", "Soviet Modernism and Brutalism",
         "Stalinist Empire Architecture", "Post-Soviet Panel Housing (Khrushchyovka)",
@@ -70,167 +525,3 @@ SEMANTIC_FEATURES = {
         "Post-box styles (UK Red Pillar vs US Blue Box)"
     ]
 }
-
-
-@st.cache_resource
-def load_model(checkpoint_path="geolocal/StreetCLIP"):
-    model = CLIPModel.from_pretrained(checkpoint_path)
-    processor = CLIPProcessor.from_pretrained(checkpoint_path)
-    return model, processor
-
-
-@st.cache_data
-def load_unesco_data():
-    file_path = "data/whc-sites-2025.xls"
-    if not os.path.exists(file_path):
-        return pd.DataFrame()
-    return pd.read_excel(file_path)
-
-
-@st.cache_data
-def load_cities_and_coords(min_population: int = 100000):
-    csv_path = "data/worldcities.csv"
-    if not os.path.exists(csv_path):
-        return None, None, None
-    df = pd.read_csv(csv_path)
-    df = df[df['population'] >= min_population].copy()
-    df = df.dropna(subset=['city', 'country', 'lat', 'lng', 'admin_name'])
-    cities_by_country = {}
-    city_to_coord = {}
-    city_to_region = {}
-    for country, group in df.groupby('country'):
-        sorted_group = group.sort_values('population', ascending=False)
-        city_list = sorted_group['city'].astype(str).unique().tolist()[:150]
-        cities_by_country[country] = city_list
-        for _, row in sorted_group.iterrows():
-            city_to_coord[(country, row['city'])] = (row['lat'], row['lng'])
-            city_to_region[(country, row['city'])] = row['admin_name']
-    return cities_by_country, city_to_coord, city_to_region
-
-
-def get_exif_coords(image):
-    try:
-        exif = image._getexif()
-        if not exif: return None
-        gps_info = {}
-        for tag, value in exif.items():
-            if TAGS.get(tag) == 'GPSInfo':
-                for t in value:
-                    sub_tag = GPSTAGS.get(t, t)
-                    gps_info[sub_tag] = value[t]
-        if gps_info:
-            def to_deg(v):
-                return float(v[0]) + float(v[1]) / 60 + float(v[2]) / 3600
-
-            lat = to_deg(gps_info['GPSLatitude'])
-            lon = to_deg(gps_info['GPSLongitude'])
-            if gps_info['GPSLatitudeRef'] != 'N': lat = -lat
-            if gps_info['GPSLongitudeRef'] != 'E': lon = -lon
-            return lat, lon
-    except:
-        return None
-    return None
-
-
-def predict_location(image: Image.Image, model, processor, cities_by_country, city_to_coord, city_to_region, unesco_df):
-    exif_coords = get_exif_coords(image)
-
-    # --- ПОДГОТОВКА ---
-    img_inputs = processor(images=image, return_tensors="pt")
-    with torch.no_grad():
-        image_features = model.get_image_features(**img_inputs)
-        if hasattr(image_features, 'pooler_output'):
-            image_features = image_features.pooler_output
-        image_features /= image_features.norm(dim=-1, keepdim=True)
-
-    logit_scale = model.logit_scale.exp()
-
-    def get_similarities(text_list):
-        text_inputs = processor(text=text_list, return_tensors="pt", padding=True)
-        with torch.no_grad():
-            text_features = model.get_text_features(**text_inputs)
-            if hasattr(text_features, 'pooler_output'):
-                text_features = text_features.pooler_output
-            text_features /= text_features.norm(dim=-1, keepdim=True)
-            logits = (image_features @ text_features.T) * logit_scale
-            return logits.softmax(dim=-1)[0]
-
-    # --- 1. СЕМАНТИЧЕСКИЙ АНАЛИЗ ---
-    semantics = {}
-    for cat, features in SEMANTIC_FEATURES.items():
-        s_probs = get_similarities(features)
-        idx = torch.argmax(s_probs).item()
-        semantics[cat] = {"label": features[idx], "conf": s_probs[idx].item()}
-
-    # --- ФИЛЬТР : ПРОВЕРКА ТИПА КОНТЕНТА ---
-    context = semantics["Image Context"]
-    is_valid_geo = "photograph" in context["label"] or "landscape" in context["label"]
-    if not is_valid_geo or context["conf"] < 0.40:
-        return {
-            "source": "Invalid Context",
-            "semantics": semantics,
-            "error": f"Тип контента: '{context['label']}', уверенность: '{context["conf"]:.1%}'. Геолокация отклонена (не географическое фото)."
-        }
-
-    # --- 2. СТРАНА ---
-    countries = list(cities_by_country.keys())
-    country_probs_tensor = get_similarities(countries)
-
-    for category, data in semantics.items():
-        if category == "Image Context": continue
-        if data["conf"] > 0.5:
-            top_k_indices = torch.topk(country_probs_tensor, 10).indices
-            check_prompts = [f"A photo of {data['label']} in {countries[idx]}" for idx in top_k_indices]
-            match_probs = get_similarities(check_prompts)
-            for i, country_idx in enumerate(top_k_indices):
-                boost = 1.0 + (match_probs[i].item() * 0.5)
-                country_probs_tensor[country_idx] *= boost
-
-    country_probs_tensor /= country_probs_tensor.sum()
-    top_c_idx = torch.argmax(country_probs_tensor).item()
-    top_country = countries[top_c_idx]
-    country_confidence = country_probs_tensor[top_c_idx].item()
-
-    # --- 3. ГОРОД ---
-    city_list = cities_by_country.get(top_country, ["Unknown"])
-    probs_city = get_similarities(city_list)
-    top_city = city_list[torch.argmax(probs_city).item()]
-    city_conf = torch.max(probs_city).item()
-    region = city_to_region.get((top_country, top_city), "Unknown Region")
-
-    # --- 4. ЮНЕСКО ---
-    landmark_found = None
-    landmark_conf = 0.0
-    if not unesco_df.empty:
-        country_unesco = unesco_df[unesco_df['states_name_en'].str.contains(top_country, na=False)]
-        if not country_unesco.empty:
-            landmarks = country_unesco['site_name_en'].tolist()
-            l_probs = get_similarities(landmarks + ["generic street", "unidentified building"])
-            l_idx = torch.argmax(l_probs).item()
-            if l_idx < len(landmarks) and l_probs[l_idx] > 0.75:
-                landmark_found = country_unesco.iloc[l_idx]
-                landmark_conf = l_probs[l_idx].item()
-
-    # --- 5. КООРДИНАТЫ ---
-    city_lat_lon = city_to_coord.get((top_country, top_city), (0.0, 0.0))
-    lat, lon = city_lat_lon
-    source = "AI Prediction"
-
-    if exif_coords:
-        lat, lon = exif_coords
-        source = "EXIF Metadata"
-    elif landmark_found is not None:
-        l_lat, l_lon = landmark_found['latitude'], landmark_found['longitude']
-        if geodesic(city_lat_lon, (l_lat, l_lon)).km < 100:
-            lat, lon = l_lat, l_lon
-            source = "UNESCO Landmark"
-
-    return {
-        "country": top_country, "country_conf": country_confidence,
-        "region": region, "city": top_city, "city_conf": city_conf,
-        "top_cities": sorted(zip(city_list, probs_city.tolist()), key=lambda x: x[1], reverse=True)[:3],
-        "country_probs": {countries[i]: country_probs_tensor[i].item() for i in range(len(countries))},
-        "landmark": landmark_found['site_name_en'] if landmark_found is not None else None,
-        "landmark_conf": landmark_conf,
-        "lat": lat, "lon": lon, "source": source, "semantics": semantics
-    }

@@ -1,4 +1,14 @@
 @echo off
-pip install -r requirements.txt
-streamlit run app.py
-pause
+setlocal
+cd /d "%~dp0"
+if not exist ".venv\Scripts\python.exe" (
+    echo .venv\Scripts\python.exe was not found.
+    pause
+    exit /b 1
+)
+if /I "%~1"=="--check" (
+    ".venv\Scripts\python.exe" -m evaluation.check_project_setup
+    exit /b
+)
+".venv\Scripts\python.exe" -m streamlit run app.py --server.address 127.0.0.1 %*
+if errorlevel 1 pause

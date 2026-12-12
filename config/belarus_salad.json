@@ -1,0 +1,13 @@
+{
+  "candidate": [
+    0,
+    1,
+    0,
+    1
+  ],
+  "gain": 0.13,
+  "agreement": -0.3,
+  "cross": 0.15,
+  "cap": 11000,
+  "crop_fallback": false
+}

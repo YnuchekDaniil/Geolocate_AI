@@ -1,5 +1,31 @@
-venv/
-.env
+# Python and tools
+/.venv/
+/venv/
 __pycache__/
-*.pyc
-.streamlit/
+*.py[cod]
+/.pytest_cache/
+/.ruff_cache/
+/.mypy_cache/
+/.idea/
+/.vscode/
+
+# Credentials and local Streamlit settings
+.env
+.env.*
+!.env.example
+/.streamlit/*
+!/.streamlit/config.toml
+
+# Local data, experiment outputs and backups
+/data/coverage/
+/data/dataset/
+/dataset/
+/output/
+/rollback/
+/archive/
+*.log
+/kernel.errors.txt
+
+# Personal documents and temporary Office files
+*.docx
+~$*

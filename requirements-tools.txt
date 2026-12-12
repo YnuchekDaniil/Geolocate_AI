@@ -1,0 +1,11 @@
+-r requirements.txt
+
+# Dataset preparation and Mapillary
+python-dotenv==1.2.4
+mapillary==1.0.16
+mercantile==1.2.1
+shapely==2.2.0
+pyproj==3.8.0
+
+# Historical PDF reporting
+reportlab
